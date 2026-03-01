@@ -370,18 +370,44 @@ export class ClaudeAcpAgent implements Agent {
   }
 
   async loadSession(params: LoadSessionRequest): Promise<LoadSessionResponse> {
-    const response = await this.createSession(
-      {
-        cwd: params.cwd,
-        mcpServers: params.mcpServers ?? [],
-        _meta: params._meta,
-      },
-      {
-        resume: params.sessionId,
-      },
-    );
+    let response: NewSessionResponse;
+    let resumed = false;
 
-    await this.replaySessionHistory(params.sessionId);
+    try {
+      // Try to resume the existing session from disk
+      response = await this.createSession(
+        {
+          cwd: params.cwd,
+          mcpServers: params.mcpServers ?? [],
+          _meta: params._meta,
+        },
+        {
+          resume: params.sessionId,
+        },
+      );
+      resumed = true;
+    } catch (resumeError) {
+      // Session file doesn't exist on disk (e.g., session was created but no
+      // query turn completed before the process exited). Fall back to creating
+      // a fresh session that reuses the same session ID.
+      this.logger?.error?.(
+        `Failed to resume session ${params.sessionId}, creating fresh session: ${resumeError}`,
+      );
+      response = await this.createSession(
+        {
+          cwd: params.cwd,
+          mcpServers: params.mcpServers ?? [],
+          _meta: params._meta,
+        },
+        {
+          forceSessionId: params.sessionId,
+        },
+      );
+    }
+
+    if (resumed) {
+      await this.replaySessionHistory(params.sessionId);
+    }
 
     // Send available commands after replay so it doesn't interleave with history
     setTimeout(() => {
@@ -1024,12 +1050,14 @@ export class ClaudeAcpAgent implements Agent {
 
   private async createSession(
     params: NewSessionRequest,
-    creationOpts: { resume?: string; forkSession?: boolean } = {},
+    creationOpts: { resume?: string; forkSession?: boolean; forceSessionId?: string } = {},
   ): Promise<NewSessionResponse> {
     // We want to create a new session id unless it is resume,
     // but not resume + forkSession.
     let sessionId;
-    if (creationOpts.forkSession) {
+    if (creationOpts.forceSessionId) {
+      sessionId = creationOpts.forceSessionId;
+    } else if (creationOpts.forkSession) {
       sessionId = randomUUID();
     } else if (creationOpts.resume) {
       sessionId = creationOpts.resume;
